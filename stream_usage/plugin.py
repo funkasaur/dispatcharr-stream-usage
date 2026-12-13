@@ -236,8 +236,7 @@ def notify(urls_text, subject, text, timeout=20):
 
 KEY = 'stream_usage'
 TASK = 'stream_usage.poll'
-DATA_DIR = '/data/plugin_data/stream_usage'
-DB = os.path.join(DATA_DIR, 'usage.sqlite3')
+DB_NAME = 'usage.sqlite3'
 REDIS_KEY = 'stream_usage:prometheus:latest'
 LOCK_KEY = 'stream_usage:poll:lock'
 LOCK_SECONDS = 600   # a poll that loses the lock rolls back instead of committing (see _owns)
@@ -341,9 +340,30 @@ def _tz(settings):
         return ZoneInfo('UTC')
 
 
-def _connect():
-    os.makedirs(DATA_DIR, exist_ok=True)
-    con = sqlite3.connect(DB, timeout=30, isolation_level=None)
+def _data_dir():
+    try:
+        from apps.plugins.loader import PluginManager
+        plugin = PluginManager.get().get_plugin(KEY)
+    except Exception:
+        logger.debug("Could not look up Dispatcharr plugin storage", exc_info=True)
+    else:
+        if plugin and plugin.data_dir:
+            return plugin.data_dir
+
+    # Before discovery, use the same parent directory and storage slug as the loader.
+    from apps.plugins.models import PluginConfig
+    cfg = PluginConfig.objects.filter(key=KEY).first()
+    slug = cfg.slug if cfg else None
+    if not isinstance(slug, str) or slug in ("", ".", "..") or os.path.basename(slug) != slug:
+        slug = KEY
+    plugins_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(plugins_dir, "_data", slug)
+
+
+def _connect(data_dir=None):
+    data_dir = data_dir or _data_dir()
+    os.makedirs(data_dir, exist_ok=True)
+    con = sqlite3.connect(os.path.join(data_dir, DB_NAME), timeout=30, isolation_level=None)
     con.execute('PRAGMA journal_mode=WAL')
     con.executescript('''
     CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, value INTEGER NOT NULL, seen INTEGER NOT NULL);
@@ -710,12 +730,12 @@ def _save_notification_state(con, delivered, retry_after):
                     [('cap_delivered', json.dumps(delivered)), ('cap_retry_after', json.dumps(retry_after))])
 
 
-def _notify_cap(redis, settings, ts):
+def _notify_cap(redis, settings, ts, data_dir):
     token = _lock(redis, NOTIFY_LOCK_KEY, NOTIFY_LOCK_SECONDS)
     if not token:
         return
     try:
-        con = _connect()
+        con = _connect(data_dir)
         try:
             _deliver_cap(con, redis, token, settings, ts)
         finally:
@@ -800,7 +820,8 @@ def poll(settings=None, redis=None, now=None):
         t0 = time.time()
         found = _scan(redis)
         scan_ms = int((time.time() - t0) * 1000)
-        con = _connect()
+        data_dir = _data_dir()
+        con = _connect(data_dir)
         try:
             _apply(con, found, ts, settings, lambda: _owns(redis, token))
             _publish(redis, con, settings, ts)
@@ -814,7 +835,7 @@ def poll(settings=None, redis=None, now=None):
         _unlock(redis, token)
     if notify_cap:
         try:
-            _notify_cap(redis, settings, ts)
+            _notify_cap(redis, settings, ts, data_dir)
         except Exception:
             logger.warning('Cap notification processing failed.')
     return len(found)
@@ -849,9 +870,9 @@ class Plugin:
     manifest_version = 2
     min_dispatcharr_version = 'v0.34.0'
     # background_tasks: Celery beat poll; proxy_internals: proxy session hashes in Redis; user_data: usernames;
-    # filesystem_write: SQLite under /data/plugin_data; subprocess: pgrep for the Reload Dispatcharr action;
+    # subprocess: pgrep for the Reload Dispatcharr action;
     # outbound_network: send optional cap alerts and test alerts.
-    capabilities = ['background_tasks', 'proxy_internals', 'user_data', 'filesystem_write', 'subprocess', 'outbound_network']
+    capabilities = ['background_tasks', 'proxy_internals', 'user_data', 'subprocess', 'outbound_network']
     fields = FIELDS
     actions = ACTIONS
 
@@ -882,13 +903,14 @@ class Plugin:
                 os.kill(int(pid), signal.SIGHUP)
             threading.Thread(target=reload_later, daemon=True).start()
             return {'status': 'ok', 'message': 'Dispatcharr reload queued.'}
+        data_dir = context.get('data_dir') or _data_dir()
         if action == 'reset':
             redis = _redis()
             token = _lock(redis)
             if not token:
                 return {'status': 'warning', 'message': 'Poll in progress; retry.'}
             try:
-                con = _connect()
+                con = _connect(data_dir)
                 with con:
                     con.execute('BEGIN IMMEDIATE')   # all tables or none (connection is in autocommit mode)
                     for table in ('snapshots', 'samples', 'hourly', 'daily', 'lifetime', 'meta', 'viewers', 'watch_pending'):
@@ -898,11 +920,11 @@ class Plugin:
             finally:
                 _unlock(redis, token)
             return {'status': 'ok', 'message': 'Usage counters reset.'}
-        con = _connect()
+        con = _connect(data_dir)
         try:
             if action == 'status':
                 meta = dict(con.execute('SELECT key,value FROM meta'))
-                return {'status': 'ok', 'message': f"Last poll: {meta.get('last_poll', 'never')}; sessions: {meta.get('sessions', '0')}; poll {meta.get('poll_ms', '?')} ms, scan {meta.get('scan_ms', '?')} ms; database: {os.path.getsize(DB)} bytes"}
+                return {'status': 'ok', 'message': f"Last poll: {meta.get('last_poll', 'never')}; sessions: {meta.get('sessions', '0')}; poll {meta.get('poll_ms', '?')} ms, scan {meta.get('scan_ms', '?')} ms; database: {os.path.getsize(os.path.join(data_dir, DB_NAME))} bytes"}
             if action in ('usage', 'show_usage'):
                 result = _usage(con, settings, params)
                 if action == 'usage':

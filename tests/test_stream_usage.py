@@ -3,7 +3,6 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
-import os
 import pathlib
 import sys
 import tempfile
@@ -66,10 +65,7 @@ class Redis:
 class StreamUsageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.patch = patch.object(mod, 'DATA_DIR', self.temp.name)
-        self.patch.start()
-        self.dbpatch = patch.object(mod, 'DB', os.path.join(self.temp.name, 'usage.sqlite3'))
-        self.dbpatch.start()
+        self.enterContext(patch.object(mod, '_data_dir', return_value=self.temp.name))
         self.redis = Redis()
         self.settings = {f['id']: f['default'] for f in mod.FIELDS}
         self.settings['publish_exporter'] = True
@@ -78,8 +74,6 @@ class StreamUsageTests(unittest.TestCase):
         mod.poll(self.settings, self.redis, 1794000000)   # install baseline: later polls count from here
 
     def tearDown(self):
-        self.dbpatch.stop()
-        self.patch.stop()
         self.temp.cleanup()
 
     def _client(self, amount, started='100'):
@@ -243,7 +237,7 @@ class StreamUsageTests(unittest.TestCase):
 
     def test_first_poll_baselines_running_sessions(self):
         self.temp2 = tempfile.TemporaryDirectory()
-        with patch.object(mod, 'DATA_DIR', self.temp2.name), patch.object(mod, 'DB', os.path.join(self.temp2.name, 'u.sqlite3')):
+        with patch.object(mod, '_data_dir', return_value=self.temp2.name):
             self._client(5000)
             mod.poll(self.settings, self.redis, self.ts)
             self.assertEqual(json.loads(self.redis.get(mod.REDIS_KEY))['totals']['out'], 0)
@@ -285,8 +279,8 @@ class StreamUsageTests(unittest.TestCase):
         before = counts()
         real = mod._connect
         class Failing:
-            def __init__(self):
-                self.con = real()
+            def __init__(self, data_dir):
+                self.con = real(data_dir)
             def __getattr__(self, name):
                 return getattr(self.con, name)
             def __enter__(self):
@@ -654,10 +648,10 @@ class StreamUsageTests(unittest.TestCase):
         self.settings.update(monthly_cap_gb=0.000001, notify_urls='jsons://example.com/alerts')
         deliver = mod._notify_cap
 
-        def newer_poll(redis, settings, ts):
+        def newer_poll(redis, settings, ts, data_dir):
             with patch.object(mod, '_notify_cap'):
                 self.assertEqual(self._scheduled_cap(1000, ts + 60), 1)
-            deliver(redis, settings, ts)
+            deliver(redis, settings, ts, data_dir)
 
         with patch.object(mod, '_notify_cap', side_effect=newer_poll), patch.object(mod, 'urlopen') as http:
             self.assertEqual(self._scheduled_cap(800, self.ts), 1)
@@ -687,6 +681,42 @@ class StreamUsageTests(unittest.TestCase):
         self.assertEqual(self.redis.get(mod.NOTIFY_LOCK_KEY), 'replacement')
         self.assertEqual(self._delivery_state(), {'cap_delivered': {second: 'over'},
                                                  'cap_retry_after': {first: self.ts + 600}})
+
+
+class PluginStorage(unittest.TestCase):
+    def test_action_and_scheduled_poll_share_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = pathlib.Path(tmp) / "state"
+            context = {"data_dir": data_dir}
+            loader = types.ModuleType("apps.plugins.loader")
+            loader.PluginManager = Mock()
+            manager = loader.PluginManager.get.return_value
+            manager.get_plugin.return_value = types.SimpleNamespace(data_dir=str(data_dir))
+            plugin = mod.Plugin()
+            settings = {f["id"]: f["default"] for f in mod.FIELDS}
+            self.assertIn("Last poll: never", plugin.run("status", {}, context)["message"])
+            self.assertTrue((data_dir / mod.DB_NAME).is_file())
+            manager.get_plugin.assert_not_called()
+            with patch.dict(sys.modules, {"apps.plugins.loader": loader}), \
+                 patch.object(mod, "_settings", return_value=(settings, True)), \
+                 patch.object(mod, "_redis", return_value=Redis()):
+                self.assertEqual(mod.scheduled_poll(), 0)
+            manager.get_plugin.assert_called_once_with(mod.KEY)
+            self.assertNotIn("Last poll: never", plugin.run("status", {}, context)["message"])
+            self.assertNotIn("filesystem_write", plugin.capabilities)
+
+    def test_storage_falls_back_to_loader_slug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            loader = types.ModuleType("apps.plugins.loader")
+            loader.PluginManager = Mock()
+            loader.PluginManager.get.return_value.get_plugin.return_value = None
+            models = types.ModuleType("apps.plugins.models")
+            models.PluginConfig = Mock()
+            models.PluginConfig.objects.filter.return_value.first.return_value = types.SimpleNamespace(slug="stream-usage")
+            code_file = pathlib.Path(tmp, "installed", "plugin.py")
+            with patch.dict(sys.modules, {"apps.plugins.loader": loader, "apps.plugins.models": models}), \
+                 patch.object(mod, "__file__", str(code_file)):
+                self.assertEqual(mod._data_dir(), str(pathlib.Path(tmp, "_data", "stream-usage")))
 
 
 class NotifierTests(unittest.TestCase):

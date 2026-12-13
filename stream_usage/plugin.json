@@ -12,7 +12,6 @@
     "background_tasks",
     "proxy_internals",
     "user_data",
-    "filesystem_write",
     "subprocess",
     "outbound_network"
   ],

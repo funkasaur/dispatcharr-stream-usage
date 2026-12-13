@@ -93,7 +93,6 @@ Requires Dispatcharr 0.34.0 or later (0.1.0 also ran on 0.33). Requested capabil
 | Run background tasks | The poll runs on Dispatcharr's Celery beat schedule. |
 | Use live proxy internals | Reads the proxy's per-session byte counters from Redis. |
 | Access user account data | Maps session user IDs to usernames. |
-| Write outside plugin storage | Keeps its SQLite database in `/data/plugin_data/stream_usage`. |
 | Run host processes | Only the **Reload Dispatcharr** action, which finds the uwsgi process to reload. |
 | Make outbound network requests | Sends optional cap and test alerts to the configured destinations. |
 
@@ -176,11 +175,20 @@ the 0.3.0 payload. Exporter 3.4.0 continues to read the byte metrics from the sa
 
 ## Notes
 
-- Data lives in `/data/plugin_data/stream_usage/usage.sqlite3` inside the Dispatcharr container.
 - The poll task runs on the `dvr` Celery queue. On Dispatcharr 0.33 the default worker rejects plugin tasks as
   unregistered ([#1460](https://github.com/Dispatcharr/Dispatcharr/issues/1460)); the `dvr` worker works on both
   0.33 and 0.34.
 - Usernames and channel names appear in the plugin output and the Exporter metrics. Keep `/metrics` private.
+
+## Storage
+
+Dispatcharr stores `usage.sqlite3` under `/data/plugins/_data/stream-usage/` for a registry install or
+`/data/plugins/_data/stream_usage/` for a ZIP import.
+
+Starting in 0.3.1, state lives only in Dispatcharr's plugin data folder. To keep state from an earlier
+version, disable the plugin and copy the contents of `/data/plugin_data/stream_usage/` into the matching directory above.
+Without the manual copy, the plugin starts fresh. After installing and enabling the plugin, restart the
+Dispatcharr container so the Celery worker registers plugin tasks.
 
 ## Development
 
