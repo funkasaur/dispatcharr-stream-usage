@@ -1,7 +1,7 @@
 {
   "name": "Stream Usage",
-  "version": "0.2.2",
-  "description": "Track sampled streaming traffic by user and channel.",
+  "version": "0.3.0",
+  "description": "Track sampled streaming traffic and watch time by user and channel.",
   "author": "funkasaur",
   "license": "MIT",
   "help_url": "https://github.com/funkasaur/dispatcharr-stream-usage",

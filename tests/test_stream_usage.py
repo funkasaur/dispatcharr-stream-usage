@@ -132,6 +132,59 @@ class StreamUsageTests(unittest.TestCase):
         finally:
             con.close()
 
+    def test_watch_time(self):
+        self._client(100, str(self.ts - 30))
+        mod.poll(self.settings, self.redis, self.ts)              # new session: watched since it started
+        self._client(200, str(self.ts - 30))
+        mod.poll(self.settings, self.redis, self.ts + 60)
+        mod.poll(self.settings, self.redis, self.ts + 120)        # no bytes moved: paused, adds nothing
+        self._client(300, str(self.ts - 30))
+        mod.poll(self.settings, self.redis, self.ts + 180)
+        self._client(400, str(self.ts - 30))
+        mod.poll(self.settings, self.redis, self.ts + 3000)       # long gap: capped at two poll intervals
+        result = self._usage(now=self.ts + 3000)
+        self.assertEqual(result['users']['today']['anonymous'], {'out': 400, 'watch': 270})
+        self.assertEqual(result['users']['month']['anonymous'], {'out': 400, 'watch': 270})
+        self.assertEqual((result['by_user'][0]['out'], result['by_user'][0]['watch']), (400, 270))
+        self.assertEqual(result['by_channel'][0]['watch'], 270)
+        self.assertEqual(set(result['periods']['hour']), {'out', 'in'})
+        payload = json.loads(self.redis.get(mod.REDIS_KEY))
+        self.assertEqual(payload['totals'], {'out': 400, 'in': 0})
+        self.assertEqual(payload['users']['out'], [{'username': 'anonymous', 'bytes': 400}])
+
+    def test_hls_client_watch_time_from_last_active(self):
+        key = 'live:channel:abc:clients:2'
+        start = str(self.ts - 20)
+        self.redis.hashes[key] = {'bytes_sent': '0', 'user_id': '1', 'connected_at': start, 'last_active': str(self.ts - 2)}
+        mod.poll(self.settings, self.redis, self.ts)
+        self.redis.hashes[key]['last_active'] = str(self.ts + 58)
+        mod.poll(self.settings, self.redis, self.ts + 60)
+        mod.poll(self.settings, self.redis, self.ts + 120)       # not touched since: stopped, adds nothing
+        self.assertEqual(self._usage(now=self.ts + 120)['users']['today']['anonymous'], {'out': 0, 'watch': 80})
+
+    def test_running_session_at_install_gets_no_back_time(self):
+        self.redis.hashes.clear()
+        con = mod._connect()
+        con.execute('DELETE FROM meta')
+        con.close()
+        self._client(100, str(self.ts - 5000))
+        mod.poll(self.settings, self.redis, self.ts)
+        self.assertEqual(self._usage()['users']['today'], {})
+        self._client(150, str(self.ts - 5000))
+        mod.poll(self.settings, self.redis, self.ts + 60)
+        self.assertEqual(self._usage(now=self.ts + 60)['users']['today']['anonymous'], {'out': 50, 'watch': 60})
+
+    def test_catch_up_watch_time_goes_to_each_viewer(self):
+        self.redis.hashes['timeshift:channel:12_s:metadata'] = {'total_bytes': '70', 'init_time': str(self.ts - 40)}
+        self.redis.hashes['timeshift:channel:12_s:clients:a'] = {'user_id': '1'}
+        self.redis.hashes['timeshift:channel:12_s:clients:b'] = {'user_id': '2'}
+        with patch.object(mod, '_names', return_value=({'shared': 'shared', '1': 'ann', '2': 'bob'}, {})):
+            mod.poll(self.settings, self.redis, self.ts)
+        users = self._usage()['users']['today']
+        self.assertEqual(users['ann'], {'out': 0, 'watch': 40})
+        self.assertEqual(users['bob'], {'out': 0, 'watch': 40})
+        self.assertEqual(users['shared'], {'out': 70, 'watch': 0})
+
     def test_timeshift_session_outbound(self):
         self.redis.hashes['timeshift:channel:12_session:metadata'] = {
             'total_bytes': '70', 'init_time': '100', 'channel_name': 'Archive'}

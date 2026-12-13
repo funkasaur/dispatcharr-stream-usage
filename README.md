@@ -12,13 +12,14 @@
 
 A [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that records how much streaming traffic your
 server moves: bytes sent to viewers (out) and bytes pulled from providers (in), by user and by channel, per hour,
-day, week and month. History is kept in a small SQLite database, so it survives restarts and container updates.
+day, week and month, plus watch time per user and channel. History is kept in a small SQLite database, so it survives restarts and container updates.
 
 Useful when a VPS plan has a bandwidth cap, or to see who and what uses the most traffic.
 
 ## Features
 
 - Samples upstream and downstream byte counters.
+- Counts watch time per user and channel.
 - Keeps aggregate history in SQLite and exposes Prometheus metrics.
 
 ## Repository structure
@@ -46,6 +47,14 @@ The numbers are sampled, not packet-exact: traffic of a session that starts and 
 and the first poll after install or reset only sets a baseline. In testing, totals agreed with the host's own
 network counters (vnStat) and Dispatcharr's proxy byte counter within about 4%. Host traffic that doesn't go through
 the proxy (M3U/EPG downloads, Redirect stream profiles, backups) is not counted.
+
+**Watch time** (0.3.0): every poll, each viewer session that moved bytes since the previous poll adds the seconds
+since that poll (or since the session started, for a new one) to its user and channel. A paused session that moved
+nothing adds nothing, and one poll adds at most two poll intervals, so a stopped worker doesn't credit the whole gap.
+Every catch-up viewer gets the time, even when the bytes go to `shared`. Watch time counts from the upgrade on.
+HLS clients count as watching while the proxy keeps touching them (`last_active`), but Dispatcharr 0.34 doesn't
+count the bytes of HLS segments per client, so per-user bytes for HLS viewers stay at zero; their channel's
+inbound bytes are still counted.
 
 ## Install
 
@@ -80,7 +89,8 @@ Requires Dispatcharr 0.34.0 or later (0.1.0 also ran on 0.33). Requested capabil
 ## Actions
 
 - **Show usage**: last hour, today, last 7 days and this month, plus the top users and channels this month.
-- **Usage API**: the same as JSON. Pass `{"hours": N}` (up to 1488) for an hourly series.
+- **Usage API**: the same as JSON, with watch seconds (`watch`) per user and channel and a `users` map of every
+  user's bytes out and watch seconds for today and this month. Pass `{"hours": N}` (up to 1488) for an hourly series.
 - **Status**: last poll time, live sessions, poll duration and database size.
 - **Apply schedule**: creates or updates the periodic poll task.
 - **Reset counters**: deletes all collected history.

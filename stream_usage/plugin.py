@@ -61,6 +61,18 @@ def _size(n):
     return f'{n} B'
 
 
+def _duration(seconds):
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    return f'{hours}h {minutes:02d}m' if hours else f'{minutes}m'
+
+
+def _epoch(value):
+    try:
+        return int(float(value))
+    except (ValueError, TypeError):
+        return 0
+
+
 def _tz(settings):
     name = settings.get('timezone')
     if not name:
@@ -154,8 +166,9 @@ def _scan(redis):
                 found[key] = (_integer(_field(data, 'bytes_sent', 0)), 'out', _field(data, 'user_id', '0'),
                               _field(data, 'content_name', 'VOD'), _field(data, 'created_at', '0'))
             elif parts[3] == 'clients':
+                # last_active: HLS clients never grow bytes_sent (0.34.1 serves segments uncounted) but are touched.
                 found[key] = (_integer(_field(data, 'bytes_sent', 0)), 'out', _field(data, 'user_id', '0'), parts[2],
-                              _field(data, 'connected_at', '0'))
+                              _field(data, 'connected_at', '0'), _epoch(_field(data, 'last_active', 0)))
             else:
                 found[key] = (_integer(_field(data, 'total_bytes', 0)), 'in', '', parts[2],
                               _field(data, 'init_time', '0'))
@@ -170,7 +183,7 @@ def _scan(redis):
 
 
 def _names(found):
-    ids = {_integer(v[2]) for v in found.values() if v[2] and v[2] != 'shared'}
+    ids = {_integer(i) for v in found.values() if v[2] and v[2] != 'shared' for i in v[2].split(',')}
     uuids = set()
     for key, value in found.items():
         if key.startswith(('live:channel:', 'ts_proxy:channel:', 'timeshift:channel:')):
@@ -214,16 +227,33 @@ def _apply(con, found, ts, settings, still_owner=lambda: True):
     with con:
         # Snapshots are read and written in one write transaction, so overlapping polls run one after the other.
         con.execute('BEGIN IMMEDIATE')
-        previous = {row[0]: row[1] for row in con.execute('SELECT key,value FROM snapshots')}
+        previous, last_seen = {}, {}
+        for snap, value, seen in con.execute('SELECT key,value,seen FROM snapshots'):
+            previous[snap], last_seen[snap] = value, seen
         seen_by = dict(con.execute('SELECT key,users FROM viewers'))
         # First poll after install or reset: baseline running sessions, count only traffic seen from now on.
         first = con.execute("SELECT 1 FROM meta WHERE key='last_poll'").fetchone() is None
-        for key, (value, direction, uid, channel, started) in found.items():
+        # Watch time per poll is capped at two intervals, so a stopped worker doesn't credit the whole gap.
+        cap = 2 * max(15, min(3600, _integer(settings.get('poll_seconds', 60))))
+        for key, (value, direction, uid, channel, started, *touched) in found.items():
             # Start time distinguishes a new session reusing the same Redis key, so within one key the counter only
             # grows; a lower value is a stale read from an overlapping poll and adds nothing.
             snap_key = key + '@' + started
             old = previous.get(snap_key)
             delta = 0 if first else value if old is None else max(0, value - old)
+            viewers = uid.split(',') if key.startswith('timeshift:') else [uid]
+            active = touched[0] if touched else 0
+            if active:
+                con.execute('INSERT INTO snapshots VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value),seen=excluded.seen',
+                            (snap_key + '#active', active, ts))
+            if direction == 'out' and not first and (delta > 0 or active > previous.get(snap_key + '#active', 0)):
+                # A session watched since the last poll (or since it started) if it moved bytes or the proxy touched it
+                # (HLS); a paused one did neither.
+                since = last_seen.get(snap_key) or _epoch(started)
+                watched = min(cap, max(0, ts - since)) if since else 0
+                for viewer in viewers:
+                    _add(con, ts, 'watch', users.get(viewer, 'anonymous'), channels.get(channel, channel), watched, tz,
+                         sample=False)
             if key.startswith('timeshift:'):
                 # One counter per catch-up channel: bytes go to a user only if that same single user was there last poll.
                 con.execute('INSERT INTO viewers VALUES (?,?) ON CONFLICT(key) DO UPDATE SET users=excluded.users', (snap_key, uid))
@@ -281,13 +311,22 @@ def _usage(con, settings, params=None, now=None):
     for field in ('user', 'channel'):
         rows = con.execute(f'''SELECT {field}, direction, SUM(amount) FROM hourly WHERE hour>=? AND {field}!=''
                              GROUP BY {field},direction''', (month_start,))
-        grouped = defaultdict(lambda: {'out': 0, 'in': 0})
+        grouped = defaultdict(lambda: {'out': 0, 'in': 0, 'watch': 0})
         for label, direction, amount in rows:
             grouped[label][direction] = amount
         by[field] = [{'name': name, **counts} for name, counts in
-                     sorted(grouped.items(), key=lambda x: (-sum(x[1].values()), x[0]))[:top]]
+                     sorted(grouped.items(), key=lambda x: (-(x[1]['out'] + x[1]['in']), -x[1]['watch'], x[0]))[:top]]
+    # Every user's bytes out and watch seconds for today and this month, from the daily archive (calendar days in tz).
+    today = dt.datetime.fromtimestamp(now, tz).date()
+    users = {}
+    for name, since in (('today', today), ('month', today.replace(day=1))):
+        totals = defaultdict(lambda: {'out': 0, 'watch': 0})
+        for user, direction, amount in con.execute('''SELECT user, direction, SUM(amount) FROM daily WHERE day>=? AND user!=''
+                                                      AND direction IN ('out','watch') GROUP BY user,direction''', (since.isoformat(),)):
+            totals[user][direction] = amount
+        users[name] = dict(sorted(totals.items()))
     result = {'v': 1, 'generated': now, 'tz': str(tz), 'periods': periods,
-              'by_user': by['user'], 'by_channel': by['channel']}
+              'by_user': by['user'], 'by_channel': by['channel'], 'users': users}
     if 'hours' in params:
         hours = max(1, min(1488, _integer(params['hours'])))
         first = now // 3600 * 3600 - (hours-1)*3600
@@ -383,8 +422,8 @@ def _schedule(settings):
 
 class Plugin:
     name = 'Stream Usage'
-    version = '0.2.2'
-    description = 'Track sampled streaming traffic by user and channel.'
+    version = '0.3.0'
+    description = 'Track sampled streaming traffic and watch time by user and channel.'
     author = 'funkasaur'
     license = 'MIT'
     help_url = 'https://github.com/funkasaur/dispatcharr-stream-usage'
@@ -442,7 +481,9 @@ class Plugin:
                 labels = {'hour': 'Last hour', 'today': 'Today', 'week': 'Last 7 days', 'month': 'This month'}
                 lines = [f"{labels[name]}: out {_size(v['out'])} / in {_size(v['in'])}" for name, v in result['periods'].items()]
                 for category, key in (('Users this month', 'by_user'), ('Channels this month', 'by_channel')):
-                    lines.append(category + ': ' + (', '.join(f"{x['name']} {_size(x['out'] + x['in'])}" for x in result[key][:5]) or 'none'))
+                    lines.append(category + ': ' + (', '.join(f"{x['name']} {_size(x['out'] + x['in'])}"
+                                                              + (f" ({_duration(x['watch'])})" if x['watch'] else '')
+                                                              for x in result[key][:5]) or 'none'))
                 return {'status': 'ok', 'message': '\n'.join(lines)}
         finally:
             con.close()
