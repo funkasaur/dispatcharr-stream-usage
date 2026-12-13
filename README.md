@@ -186,8 +186,9 @@ Dispatcharr stores `usage.sqlite3` under `/data/plugins/_data/stream-usage/` for
 `/data/plugins/_data/stream_usage/` for a ZIP import.
 
 Starting in 0.3.1, state lives only in Dispatcharr's plugin data folder. To keep state from an earlier
-version, disable the plugin and copy the contents of `/data/plugin_data/stream_usage/` into the matching directory above.
-Without the manual copy, the plugin starts fresh. After installing and enabling the plugin, restart the
+version, disable the plugin and, if the directory above is still empty, copy the contents of
+`/data/plugin_data/stream_usage/` into it. Never copy over a directory that already has state. Without the manual copy,
+the plugin starts fresh. After installing and enabling the plugin, restart the
 Dispatcharr container so the Celery worker registers plugin tasks.
 
 ## Development
