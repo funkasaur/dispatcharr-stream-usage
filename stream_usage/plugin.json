@@ -1,6 +1,6 @@
 {
   "name": "Stream Usage",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Track sampled streaming traffic and watch time by user and channel.",
   "author": "funkasaur",
   "license": "MIT",
@@ -13,7 +13,8 @@
     "proxy_internals",
     "user_data",
     "filesystem_write",
-    "subprocess"
+    "subprocess",
+    "outbound_network"
   ],
   "fields": [
     {
@@ -58,6 +59,60 @@
       "label": "Publish for Exporter",
       "type": "boolean",
       "default": false
+    },
+    {
+      "id": "monthly_cap_gb",
+      "label": "Monthly cap (GB)",
+      "type": "number",
+      "default": 0,
+      "help_text": "Sampled streaming traffic in decimal GB. 0 disables the cap."
+    },
+    {
+      "id": "cap_warn_percent",
+      "label": "Cap warning percent",
+      "type": "number",
+      "default": 80
+    },
+    {
+      "id": "cap_direction",
+      "label": "Cap traffic direction",
+      "type": "select",
+      "default": "both",
+      "options": [
+        {
+          "value": "both",
+          "label": "Both"
+        },
+        {
+          "value": "out",
+          "label": "Outbound"
+        },
+        {
+          "value": "in",
+          "label": "Inbound"
+        }
+      ]
+    },
+    {
+      "id": "min_watch_seconds",
+      "label": "Minimum watch seconds",
+      "type": "number",
+      "default": 0
+    },
+    {
+      "id": "notify_urls",
+      "label": "Notification URLs",
+      "type": "string",
+      "input_type": "password",
+      "default": "",
+      "help_text": "Separate URLs with spaces. Formats: tgram://, discord://, slack://, ntfy[s]://, gotify[s]://, pover://, json[s]://, mailto://. See the README for syntax."
+    },
+    {
+      "id": "server_label",
+      "label": "Server label",
+      "type": "string",
+      "default": "",
+      "help_text": "Name used in alerts. Blank uses the hostname."
     }
   ],
   "actions": [
@@ -75,6 +130,11 @@
       "id": "status",
       "label": "Status",
       "button_label": "Status"
+    },
+    {
+      "id": "test_alert",
+      "label": "Test alert",
+      "button_label": "Send"
     },
     {
       "id": "apply_schedule",

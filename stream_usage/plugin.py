@@ -1,14 +1,238 @@
 """Persistent sampled traffic accounting for Dispatcharr streams."""
 import datetime as dt
 import json
+import logging
+import math
 import os
 import sqlite3
 import time
 import uuid
 from collections import defaultdict
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from celery import shared_task
+
+# --- notifier: begin ---
+import base64
+import hashlib
+import json as _notify_json
+import smtplib
+import ssl
+from email.message import EmailMessage
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+
+_NOTIFY_SERVICES = {
+    'tgram': 'telegram', 'discord': 'discord', 'slack': 'slack',
+    'ntfy': 'ntfy', 'ntfys': 'ntfy', 'gotify': 'gotify', 'gotifys': 'gotify',
+    'pover': 'pushover', 'json': 'json', 'jsons': 'json', 'mailto': 'email',
+}
+
+
+def _notify_origin(authority, transport):
+    authority = unquote(authority)
+    if any(c in '/?#@' or c.isspace() or ord(c) < 32 for c in authority):
+        raise ValueError
+    origin = urlsplit(f'{transport}://{authority}')
+    if not origin.hostname or origin.port == 0:
+        raise ValueError
+    return origin._replace(netloc=origin.netloc.lower())
+
+
+def _notify_path(path):
+    return '/'.join(quote(unquote(part), safe='') for part in path.split('/'))
+
+
+def _notify_addresses(scheme, value):
+    service = _NOTIFY_SERVICES[scheme]
+    if service in ('telegram', 'discord', 'slack'):
+        parts = tuple(unquote(part) for part in value.split('/'))
+        if not all(parts):
+            raise ValueError
+        if service == 'telegram' and len(parts) >= 2:
+            token, *chats = parts
+            chats = tuple(dict.fromkeys(chats))
+            return (token, *sorted(chats)), [(token, chat) for chat in chats]
+        if (service == 'discord' and len(parts) == 2) or (service == 'slack' and len(parts) == 3):
+            return parts, [parts]
+        raise ValueError
+    if service == 'pushover':
+        user, sep, token = value.partition('@')
+        if not (user and sep and token) or '/' in value or '@' in token:
+            raise ValueError
+        parts = unquote(user), unquote(token)
+    elif service == 'email':
+        server, sep, options = value.partition('?')
+        auth, at, authority = server.rpartition('@')
+        user, colon, password = auth.partition(':')
+        query = parse_qs(options, keep_blank_values=True)
+        security, = query.get('security', ['starttls'])
+        recipients, = query.get('to', [''])
+        recipients = tuple(address.strip() for address in recipients.split(','))
+        if (not sep or (at and not (user and colon))
+                or security not in ('starttls', 'ssl', 'none')
+                or not all('@' in address and '\n' not in address and '\r' not in address for address in recipients)):
+            raise ValueError
+        origin = _notify_origin(authority, 'smtp')
+        port = origin.port or {'starttls': 587, 'ssl': 465, 'none': 25}[security]
+        parts = origin.hostname, port, unquote(user), unquote(password), recipients, security
+    else:
+        transport = 'https' if scheme.endswith('s') else 'http'
+        authority, slash, path = value.partition('/')
+        if scheme == 'ntfy' and not slash and authority:
+            transport, authority, slash, path = 'https', 'ntfy.sh', '/', authority
+        if not slash or (not path and service != 'json'):
+            raise ValueError
+        auth, at, host = authority.rpartition('@')
+        if at and service != 'ntfy':
+            raise ValueError
+        origin = _notify_origin(host, transport).geturl()
+        if service == 'ntfy':
+            user, colon, password = auth.partition(':')
+            if '/' in path or (at and not (user and colon)):
+                raise ValueError
+            parts = origin + '/' + _notify_path(path), unquote(user), unquote(password)
+        elif service == 'gotify':
+            if '/' in path:
+                raise ValueError
+            parts = origin + '/message', unquote(path)
+        else:
+            # Keep the webhook path and query semantics, including escaped delimiters.
+            parts = (origin + '/' + quote(path, safe="/%:@!$&'()*+,;=?[]"),)
+    return parts, [parts]
+
+
+def parse_urls(urls_text):
+    targets, errors = [], []
+    if not isinstance(urls_text, str):
+        return targets, ['target 1: invalid target'] if urls_text is not None else errors
+    for ordinal, url in enumerate(urls_text.split(), 1):
+        scheme, sep, value = url.partition('://')
+        scheme = scheme.lower()
+        service = _NOTIFY_SERVICES.get(scheme) if sep else None
+        if service is None:
+            errors.append(f'target {ordinal}: unsupported scheme')
+            continue
+        label = f'target {ordinal} ({service})'
+        try:
+            normalized, destinations = _notify_addresses(scheme, value)
+        except ValueError:
+            errors.append(f'{label}: invalid target')
+            continue
+        fingerprint = hashlib.sha256(_notify_json.dumps([service, normalized]).encode()).hexdigest()
+        for destination in destinations:
+            key = fingerprint
+            if service == 'telegram':
+                key = hashlib.sha256(f'{fingerprint}:{destination[1]}'.encode()).hexdigest()
+            targets.append((key, service, label, destination))
+    return targets, errors
+
+
+def _notify_post(url, body, timeout, headers=None):
+    if headers is None:
+        headers = {'Content-Type': 'application/json'}
+        body = _notify_json.dumps(body).encode()
+    request = Request(url, data=body, method='POST')
+    # Keep authentication headers on the original request if the endpoint redirects.
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)
+    with urlopen(request, timeout=timeout, context=ssl.create_default_context()):
+        pass
+
+
+def _notify_email(address, subject, text, timeout):
+    host, port, user, password, recipients, security = address
+    msg = EmailMessage()
+    msg['From'] = user or 'dispatcharr@localhost'
+    msg['To'] = ', '.join(recipients)
+    msg['Subject'] = subject
+    msg.set_content(text)
+    if security == 'ssl':
+        connection = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        connection = smtplib.SMTP(host, port, timeout=timeout)
+    with connection as smtp:
+        if security == 'starttls':
+            smtp.starttls(context=ssl.create_default_context())
+        if user:
+            smtp.login(user, password)
+        try:
+            refused = smtp.send_message(msg)
+        except smtplib.SMTPRecipientsRefused as error:
+            refused = error.recipients
+        if refused:
+            code, _ = next(iter(refused.values()))
+            raise smtplib.SMTPResponseException(code, b'')
+
+
+def _notify_send(target, subject, text, timeout):
+    _, service, _, address = target
+    message = f'{subject}\n{text}' if subject else text
+    if service == 'telegram':
+        token, chat = address
+        url = f'https://api.telegram.org/bot{quote(token, safe=":")}/sendMessage'
+        for start in range(0, max(1, len(message)), 3900):
+            _notify_post(url, {'chat_id': chat, 'text': message[start:start + 3900]}, timeout)
+    elif service == 'discord':
+        url = 'https://discord.com/api/webhooks/' + '/'.join(quote(part, safe='') for part in address)
+        for start in range(0, max(1, len(message)), 1900):
+            _notify_post(url, {'content': message[start:start + 1900]}, timeout)
+    elif service == 'slack':
+        url = 'https://hooks.slack.com/services/' + '/'.join(quote(part, safe='') for part in address)
+        _notify_post(url, {'text': message}, timeout)
+    elif service == 'ntfy':
+        url, user, password = address
+        headers = {'Content-Type': 'text/plain; charset=utf-8', 'Title': ' '.join(subject.splitlines()).encode()}
+        if user:
+            headers['Authorization'] = b'Basic ' + base64.b64encode(f'{user}:{password}'.encode())
+        _notify_post(url, text.encode(), timeout, headers)
+    elif service == 'gotify':
+        url, token = address
+        headers = {'Content-Type': 'application/json', 'X-Gotify-Key': token}
+        _notify_post(url, _notify_json.dumps({'title': subject, 'message': text}).encode(), timeout, headers)
+    elif service == 'pushover':
+        user, token = address
+        body = urlencode({'user': user, 'token': token, 'title': subject, 'message': text}).encode()
+        _notify_post('https://api.pushover.net/1/messages.json', body, timeout,
+                     {'Content-Type': 'application/x-www-form-urlencoded'})
+    elif service == 'json':
+        _notify_post(address[0], {'title': subject, 'body': text, 'type': 'info'}, timeout)
+    elif service == 'email':
+        _notify_email(address, subject, text, timeout)
+
+
+def _notify_target(target, subject, text, timeout=20):
+    try:
+        _notify_send(target, subject, text, timeout)
+        return None
+    except HTTPError as error:
+        reason = f'HTTP {error.code}' if isinstance(error.code, int) and 100 <= error.code <= 599 else 'connection failed'
+    except smtplib.SMTPResponseException as error:
+        code = error.smtp_code
+        reason = f'SMTP error {code}' if isinstance(code, int) and 100 <= code <= 599 else 'connection failed'
+    except Exception as error:
+        # urllib wraps some transport errors in URLError. Inspect the type only.
+        cause = getattr(error, 'reason', error)
+        if isinstance(cause, TimeoutError):
+            reason = 'timed out'
+        elif isinstance(cause, ssl.SSLError):
+            reason = 'TLS error'
+        else:
+            reason = 'connection failed'
+    return f'{target[2]}: {reason}'
+
+
+def notify(urls_text, subject, text, timeout=20):
+    targets, errors = parse_urls(urls_text)
+    for target in targets:
+        error = _notify_target(target, subject, text, timeout)
+        if error:
+            errors.append(error)
+    return errors
+# --- notifier: end ---
 
 KEY = 'stream_usage'
 TASK = 'stream_usage.poll'
@@ -17,6 +241,10 @@ DB = os.path.join(DATA_DIR, 'usage.sqlite3')
 REDIS_KEY = 'stream_usage:prometheus:latest'
 LOCK_KEY = 'stream_usage:poll:lock'
 LOCK_SECONDS = 600   # a poll that loses the lock rolls back instead of committing (see _owns)
+NOTIFY_LOCK_KEY = 'stream_usage:notify:lock'
+NOTIFY_LOCK_SECONDS = 120
+NOTIFY_RETRY_SECONDS = 600
+logger = logging.getLogger(__name__)
 FIELDS = [
     {'id': 'poll_enabled', 'label': 'Enable polling', 'type': 'boolean', 'default': True},
     {'id': 'poll_seconds', 'label': 'Poll seconds', 'type': 'number', 'default': 60},
@@ -26,11 +254,24 @@ FIELDS = [
     {'id': 'daily_days', 'label': 'Daily retention days', 'type': 'number', 'default': 400},
     {'id': 'top_n', 'label': 'Top users and channels', 'type': 'number', 'default': 5},
     {'id': 'publish_exporter', 'label': 'Publish for Exporter', 'type': 'boolean', 'default': False},
+    {'id': 'monthly_cap_gb', 'label': 'Monthly cap (GB)', 'type': 'number', 'default': 0,
+     'help_text': 'Sampled streaming traffic in decimal GB. 0 disables the cap.'},
+    {'id': 'cap_warn_percent', 'label': 'Cap warning percent', 'type': 'number', 'default': 80},
+    {'id': 'cap_direction', 'label': 'Cap traffic direction', 'type': 'select', 'default': 'both',
+     'options': [{'value': 'both', 'label': 'Both'}, {'value': 'out', 'label': 'Outbound'},
+                 {'value': 'in', 'label': 'Inbound'}]},
+    {'id': 'min_watch_seconds', 'label': 'Minimum watch seconds', 'type': 'number', 'default': 0},
+    {'id': 'notify_urls', 'label': 'Notification URLs', 'type': 'string', 'input_type': 'password', 'default': '',
+     'help_text': 'Separate URLs with spaces. Formats: tgram://, discord://, slack://, ntfy[s]://, '
+                  'gotify[s]://, pover://, json[s]://, mailto://. See the README for syntax.'},
+    {'id': 'server_label', 'label': 'Server label', 'type': 'string', 'default': '',
+     'help_text': 'Name used in alerts. Blank uses the hostname.'},
 ]
 ACTIONS = [
     {'id': 'show_usage', 'label': 'Show usage', 'button_label': 'Show'},
     {'id': 'usage', 'label': 'Usage API', 'button_label': 'Get JSON'},
     {'id': 'status', 'label': 'Status', 'button_label': 'Status'},
+    {'id': 'test_alert', 'label': 'Test alert', 'button_label': 'Send'},
     {'id': 'apply_schedule', 'label': 'Apply schedule', 'button_label': 'Apply'},
     {'id': 'reset', 'label': 'Reset counters', 'button_label': 'Reset', 'button_color': 'red',
      'confirm': {'required': True, 'title': 'Reset usage?', 'message': 'Delete all collected stream usage history?'}},
@@ -50,8 +291,16 @@ def _field(data, name, default=''):
 def _integer(value):
     try:
         return max(0, int(value))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def _number(value, default):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (ValueError, TypeError, OverflowError):
+        return default
 
 
 def _size(n):
@@ -108,6 +357,7 @@ def _connect():
        PRIMARY KEY(direction,user,channel));
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS viewers (key TEXT PRIMARY KEY, users TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS watch_pending (key TEXT PRIMARY KEY, seconds INTEGER, qualified INTEGER, seen INTEGER);
     ''')
     return con
 
@@ -126,19 +376,19 @@ def _redis():
     return RedisClient.get_client()
 
 
-def _lock(redis):
+def _lock(redis, key=LOCK_KEY, seconds=LOCK_SECONDS):
     token = uuid.uuid4().hex
-    if not redis.set(LOCK_KEY, token, nx=True, ex=LOCK_SECONDS):
+    if not redis.set(key, token, nx=True, ex=seconds):
         return None
     return token
 
 
-def _owns(redis, token):
-    return _text(redis.get(LOCK_KEY) or b'') == token
+def _owns(redis, token, key=LOCK_KEY):
+    return _text(redis.get(key) or b'') == token
 
 
-def _unlock(redis, token):
-    redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0", 1, LOCK_KEY, token)
+def _unlock(redis, token, key=LOCK_KEY):
+    redis.eval("if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0", 1, key, token)
 
 
 def _scan(redis):
@@ -223,6 +473,7 @@ def _add(con, ts, direction, user, channel, amount, tz, sample=True):
 def _apply(con, found, ts, settings, still_owner=lambda: True):
     users, channels = _names(found)
     tz = _tz(settings)
+    minimum = math.ceil(max(0, _number(settings.get('min_watch_seconds'), 0)))
     poll_totals = defaultdict(int)
     with con:
         # Snapshots are read and written in one write transaction, so overlapping polls run one after the other.
@@ -231,6 +482,9 @@ def _apply(con, found, ts, settings, still_owner=lambda: True):
         for snap, value, seen in con.execute('SELECT key,value,seen FROM snapshots'):
             previous[snap], last_seen[snap] = value, seen
         seen_by = dict(con.execute('SELECT key,users FROM viewers'))
+        con.execute('DELETE FROM watch_pending WHERE seen < ?', (ts - 86400,))
+        pending = {key: (seconds, qualified) for key, seconds, qualified
+                   in con.execute('SELECT key,seconds,qualified FROM watch_pending')} if minimum else {}
         # First poll after install or reset: baseline running sessions, count only traffic seen from now on.
         first = con.execute("SELECT 1 FROM meta WHERE key='last_poll'").fetchone() is None
         # Watch time per poll is capped at two intervals, so a stopped worker doesn't credit the whole gap.
@@ -246,13 +500,26 @@ def _apply(con, found, ts, settings, still_owner=lambda: True):
             if active:
                 con.execute('INSERT INTO snapshots VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value),seen=excluded.seen',
                             (snap_key + '#active', active, ts))
-            if direction == 'out' and not first and (delta > 0 or active > previous.get(snap_key + '#active', 0)):
-                # A session watched since the last poll (or since it started) if it moved bytes or the proxy touched it
-                # (HLS); a paused one did neither.
-                since = last_seen.get(snap_key) or _epoch(started)
-                watched = min(cap, max(0, ts - since)) if since else 0
+            if direction == 'out':
+                watched = 0
+                if not first and (delta > 0 or active > previous.get(snap_key + '#active', 0)):
+                    # HLS can advance its last-active time without moving any counted bytes.
+                    since = last_seen.get(snap_key) or _epoch(started)
+                    watched = min(cap, max(0, ts - since)) if since else 0
                 for viewer in viewers:
-                    _add(con, ts, 'watch', users.get(viewer, 'anonymous'), channels.get(channel, channel), watched, tz,
+                    credit = watched
+                    if minimum:
+                        # Use the viewer ID so two accounts with the same display label remain independent.
+                        watch_key = snap_key + '|' + viewer
+                        seconds, qualified = pending.pop(watch_key, (0, 0))
+                        if not qualified:
+                            seconds += watched
+                            qualified = int(seconds >= minimum)
+                            credit = seconds if qualified else 0
+                        if seconds:
+                            con.execute('INSERT OR REPLACE INTO watch_pending VALUES (?,?,?,?)',
+                                        (watch_key, seconds, qualified, ts))
+                    _add(con, ts, 'watch', users.get(viewer, 'anonymous'), channels.get(channel, channel), credit, tz,
                          sample=False)
             if key.startswith('timeshift:'):
                 # One counter per catch-up channel: bytes go to a user only if that same single user was there last poll.
@@ -272,6 +539,8 @@ def _apply(con, found, ts, settings, still_owner=lambda: True):
         # Keep vanished sessions a day so a session that reappears is not counted from zero.
         con.execute('DELETE FROM snapshots WHERE seen < ?', (ts - 86400,))
         con.execute('DELETE FROM viewers WHERE key NOT IN (SELECT key FROM snapshots)')
+        con.executemany('DELETE FROM watch_pending WHERE key=?',
+                        ((key,) for key, (_, qualified) in pending.items() if not qualified))
         con.execute('DELETE FROM samples WHERE ts < ?', (ts - max(1, _integer(settings.get('hourly_days'))) * 86400,))
         con.execute('DELETE FROM hourly WHERE hour < ?', (ts - max(1, _integer(settings.get('hourly_days'))) * 86400,))
         cutoff = (dt.datetime.fromtimestamp(ts, tz).date() - dt.timedelta(days=max(1, _integer(settings.get('daily_days'))))).isoformat()
@@ -290,21 +559,51 @@ def _periods(ts, tz):
             'month': int(month.timestamp())}
 
 
+def _period_bytes(con, settings, name, start, now, tz):
+    # Daily archive supports calendar periods beyond hourly retention.
+    if name == 'month' and start < now - max(1, _integer(settings.get('hourly_days'))) * 86400:
+        rows = con.execute('SELECT direction,SUM(amount) FROM daily WHERE day>=? GROUP BY direction',
+                           (dt.datetime.fromtimestamp(start, tz).date().isoformat(),))
+    else:
+        rows = con.execute('SELECT direction,SUM(amount) FROM samples WHERE ts>=? GROUP BY direction', (start,))
+    values = dict(rows)
+    return {'out': values.get('out', 0), 'in': values.get('in', 0)}
+
+
+def _monthly_cap(settings, month_bytes, now, month_start, tz):
+    limit = _integer(Decimal(str(_number(settings.get('monthly_cap_gb'), 0))) * 10**9)
+    if not limit:
+        return None
+    direction = settings.get('cap_direction')
+    used = month_bytes[direction] if direction in ('in', 'out') else sum(month_bytes.values())
+    threshold = max(0, min(100, _number(settings.get('cap_warn_percent'), 80)))
+    warn = math.ceil(limit * Decimal(str(threshold)) / 100)
+    elapsed = now - month_start
+    projected = None
+    if elapsed >= 86400:
+        start = dt.datetime.fromtimestamp(month_start, tz).date()
+        next_start = (start + dt.timedelta(days=32)).replace(day=1)
+        next_month = dt.datetime.combine(next_start, dt.time(), tz)
+        month_seconds = int(next_month.timestamp()) - month_start
+        projected = used * month_seconds // elapsed
+    if used >= limit:
+        state, code = 'over', 3
+    elif used >= warn:
+        state, code = 'warn', 2
+    elif projected is not None and projected > limit:
+        state, code = 'pace', 1
+    else:
+        state, code = 'ok', 0
+    return {'limit_bytes': limit, 'warn_bytes': warn, 'used_bytes': used, 'percent': 100 * used / limit,
+            'projected_bytes': projected, 'state': state, 'state_code': code}
+
+
 def _usage(con, settings, params=None, now=None):
     params = params or {}
     now = int(time.time() if now is None else now)
     tz = _tz(settings)
     starts = _periods(now, tz)
-    periods = {}
-    for name, start in starts.items():
-        # Daily archive supports calendar periods beyond hourly retention.
-        if name == 'month' and start < now - max(1, _integer(settings.get('hourly_days'))) * 86400:
-            rows = con.execute('SELECT direction,SUM(amount) FROM daily WHERE day>=? GROUP BY direction',
-                               (dt.datetime.fromtimestamp(start, tz).date().isoformat(),))
-        else:
-            rows = con.execute('SELECT direction,SUM(amount) FROM samples WHERE ts>=? GROUP BY direction', (start,))
-        values = dict(rows)
-        periods[name] = {'out': values.get('out', 0), 'in': values.get('in', 0)}
+    periods = {name: _period_bytes(con, settings, name, start, now, tz) for name, start in starts.items()}
     top = max(1, min(100, _integer(params.get('top', settings.get('top_n', 5)))))
     month_start = starts['month']
     by = {}
@@ -327,10 +626,13 @@ def _usage(con, settings, params=None, now=None):
         users[name] = dict(sorted(totals.items()))
     result = {'v': 1, 'generated': now, 'tz': str(tz), 'periods': periods,
               'by_user': by['user'], 'by_channel': by['channel'], 'users': users}
+    cap = _monthly_cap(settings, periods['month'], now, month_start, tz)
+    if cap is not None:
+        result['cap'] = cap
     if 'hours' in params:
         hours = max(1, min(1488, _integer(params['hours'])))
         first = now // 3600 * 3600 - (hours-1)*3600
-        buckets = defaultdict(lambda: {'out': 0, 'in': 0})
+        buckets = defaultdict(lambda: {'out': 0, 'in': 0, 'watch': 0})
         for hour, direction, amount in con.execute('SELECT hour,direction,SUM(amount) FROM hourly WHERE hour>=? GROUP BY hour,direction', (first,)):
             buckets[hour][direction] = amount
         result['series'] = [{'hour': h, **buckets[h]} for h in range(first, first+hours*3600, 3600)]
@@ -345,15 +647,16 @@ def _bounded_lifetime(con, column, label, direction, top):
     old = con.execute('SELECT value FROM meta WHERE key=?', (pin_key,)).fetchone()
     old_other = con.execute('SELECT value FROM meta WHERE key=?', (other_key,)).fetchone()
     pinned = json.loads(old[0]) if old else []
-    # New labels can be admitted while other has never carried bytes. Once it
+    # New labels can be admitted while other has never carried usage. Once it
     # has, membership is fixed so its counter cannot decrease.
     if not old or not old_other or _integer(old_other[0]) == 0:
         pinned += [name for name, _ in rows if name not in pinned and name != 'other'][:max(0, top - len(pinned))]
     amounts = dict(rows)
-    result = [{label: name, 'bytes': amounts.get(name, 0)} for name in pinned]
+    metric = 'seconds' if direction == 'watch' else 'bytes'
+    result = [{label: name, metric: amounts.get(name, 0)} for name in pinned]
     other = sum(amount for name, amount in rows if name not in pinned)
     if other:
-        result.append({label: 'other', 'bytes': other})
+        result.append({label: 'other', metric: other})
     con.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                 (pin_key, json.dumps(pinned)))
     con.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -369,13 +672,121 @@ def _publish(redis, con, settings, ts):
     totals = dict(con.execute('SELECT direction,SUM(amount) FROM lifetime GROUP BY direction'))
     top = max(1, min(100, _integer(settings.get('top_n', 5))))
     users, channels = {}, {}
-    for direction in ('out', 'in'):
+    for direction in ('out', 'in', 'watch'):
         users[direction] = _bounded_lifetime(con, 'user', 'username', direction, top)
         channels[direction] = _bounded_lifetime(con, 'channel', 'channel', direction, top)
     con.commit()
-    payload = {'v': 1, 'generated': ts, 'last_poll': ts, 'totals': {'out': totals.get('out', 0), 'in': totals.get('in', 0)},
+    payload = {'v': 1, 'generated': ts, 'last_poll': ts,
+               'totals': {direction: totals.get(direction, 0) for direction in ('out', 'in', 'watch')},
                'periods': usage['periods'], 'users': users, 'channels': channels}
-    redis.set(REDIS_KEY, json.dumps(payload, separators=(',', ':')))
+    if 'cap' in usage:
+        payload['cap'] = usage['cap']
+    raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    if len(raw) > 60 * 1024:
+        del users['watch'], channels['watch']
+        logger.warning('Exporter payload exceeds 60 KiB; omitted watch lists.')
+        raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    if len(raw) > 64 * 1024:
+        del payload['totals']['watch']
+        payload.pop('cap', None)
+        raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    redis.set(REDIS_KEY, raw)
+
+
+def _cap_summary(cap):
+    line = f"{_size(cap['used_bytes'])} of {_size(cap['limit_bytes'])} ({cap['percent']:.0f}%)"
+    if cap['projected_bytes'] is not None:
+        line += f", on pace for {_size(cap['projected_bytes'])}"
+    return line
+
+
+def _server_label(settings):
+    from socket import gethostname
+    return (settings.get('server_label') or '').strip() or gethostname()
+
+
+def _save_notification_state(con, delivered, retry_after):
+    con.executemany('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                    [('cap_delivered', json.dumps(delivered)), ('cap_retry_after', json.dumps(retry_after))])
+
+
+def _notify_cap(redis, settings, ts):
+    token = _lock(redis, NOTIFY_LOCK_KEY, NOTIFY_LOCK_SECONDS)
+    if not token:
+        return
+    try:
+        con = _connect()
+        try:
+            _deliver_cap(con, redis, token, settings, ts)
+        finally:
+            con.close()
+    finally:
+        _unlock(redis, token, NOTIFY_LOCK_KEY)
+
+
+def _deliver_cap(con, redis, token, settings, ts):
+    targets, errors = parse_urls(settings.get('notify_urls'))
+    targets = {target[0]: target for target in targets}
+    for error in errors:
+        logger.warning('%s', error)
+
+    def owns():
+        return _owns(redis, token, NOTIFY_LOCK_KEY)
+
+    with con:
+        con.execute('BEGIN IMMEDIATE')
+        if not owns():
+            return
+        meta = dict(con.execute("SELECT key,value FROM meta WHERE key IN ('last_poll','cap_delivered','cap_retry_after')"))
+        now = max(ts, _integer(meta.get('last_poll')))
+        tz = _tz(settings)
+        month_start = _periods(now, tz)['month']
+        month_bytes = _period_bytes(con, settings, 'month', month_start, now, tz)
+        cap = _monthly_cap(settings, month_bytes, now, month_start, tz)
+        delivered = json.loads(meta.get('cap_delivered', '{}'))
+        retry_after = json.loads(meta.get('cap_retry_after', '{}'))
+        removed = (delivered.keys() | retry_after.keys()) - targets.keys()
+        if removed:
+            for key in removed:
+                delivered.pop(key, None)
+                retry_after.pop(key, None)
+            if owns():
+                _save_notification_state(con, delivered, retry_after)
+
+    if cap is None or not targets:
+        return
+    state = cap['state']
+    subject = f"{_server_label(settings)}: Stream Usage cap {state}"
+    body = _cap_summary(cap)
+    if cap['projected_bytes'] is None:
+        body += ', projection unavailable in the first 24 hours'
+    for key, target in targets.items():
+        if delivered.get(key, 'ok') == state or time.time() < retry_after.get(key, 0):
+            continue
+        with con:
+            con.execute('BEGIN IMMEDIATE')
+            if not owns() or not con.execute("SELECT 1 FROM meta WHERE key='last_poll'").fetchone():
+                return
+            # Reserve before making the request so a new lock owner skips an in-flight destination.
+            reservation = time.time() + NOTIFY_RETRY_SECONDS
+            retry_after[key] = reservation
+            _save_notification_state(con, delivered, retry_after)
+        if not owns():
+            return
+        error = _notify_target(target, subject, body)
+        if error:
+            logger.warning('%s', error)
+        with con:
+            con.execute('BEGIN IMMEDIATE')
+            stored = con.execute("SELECT value FROM meta WHERE key='cap_retry_after'").fetchone()
+            if not owns() or not stored or json.loads(stored[0]).get(key) != reservation:
+                return
+            if error:
+                retry_after[key] = time.time() + NOTIFY_RETRY_SECONDS
+            else:
+                delivered[key] = state
+                del retry_after[key]
+            _save_notification_state(con, delivered, retry_after)
 
 
 def poll(settings=None, redis=None, now=None):
@@ -395,11 +806,18 @@ def poll(settings=None, redis=None, now=None):
             _publish(redis, con, settings, ts)
             for name, ms in (('scan_ms', scan_ms), ('poll_ms', int((time.time() - t0) * 1000))):
                 con.execute("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (name, str(ms)))
+            notify_cap = settings.get('notify_urls') or con.execute(
+                "SELECT 1 FROM meta WHERE key IN ('cap_delivered','cap_retry_after') AND value!='{}'").fetchone()
         finally:
             con.close()
-        return len(found)
     finally:
         _unlock(redis, token)
+    if notify_cap:
+        try:
+            _notify_cap(redis, settings, ts)
+        except Exception:
+            logger.warning('Cap notification processing failed.')
+    return len(found)
 
 
 @shared_task(name=TASK)
@@ -422,7 +840,7 @@ def _schedule(settings):
 
 class Plugin:
     name = 'Stream Usage'
-    version = '0.3.0'
+    version = '0.3.1'
     description = 'Track sampled streaming traffic and watch time by user and channel.'
     author = 'funkasaur'
     license = 'MIT'
@@ -431,8 +849,9 @@ class Plugin:
     manifest_version = 2
     min_dispatcharr_version = 'v0.34.0'
     # background_tasks: Celery beat poll; proxy_internals: proxy session hashes in Redis; user_data: usernames;
-    # filesystem_write: SQLite under /data/plugin_data; subprocess: pgrep for the Reload Dispatcharr action.
-    capabilities = ['background_tasks', 'proxy_internals', 'user_data', 'filesystem_write', 'subprocess']
+    # filesystem_write: SQLite under /data/plugin_data; subprocess: pgrep for the Reload Dispatcharr action;
+    # outbound_network: send optional cap alerts and test alerts.
+    capabilities = ['background_tasks', 'proxy_internals', 'user_data', 'filesystem_write', 'subprocess', 'outbound_network']
     fields = FIELDS
     actions = ACTIONS
 
@@ -441,6 +860,16 @@ class Plugin:
         settings.update(context.get('settings') or {})
         if action == 'apply_schedule':
             return {'status': 'ok', 'message': _schedule(settings)}
+        if action == 'test_alert':
+            urls = settings.get('notify_urls') or ''
+            if isinstance(urls, str) and not urls.strip():
+                return {'status': 'warning', 'message': 'Configure at least one notification URL.'}
+            errors = notify(urls, f'{_server_label(settings)}: Stream Usage test alert', 'Test notification.')
+            for error in errors:
+                logger.warning('%s', error)
+            if errors:
+                return {'status': 'warning', 'message': '\n'.join(errors)}
+            return {'status': 'ok', 'message': 'Test alert sent.'}
         if action == 'reload_dispatcharr':
             import signal
             import subprocess
@@ -462,7 +891,7 @@ class Plugin:
                 con = _connect()
                 with con:
                     con.execute('BEGIN IMMEDIATE')   # all tables or none (connection is in autocommit mode)
-                    for table in ('snapshots', 'samples', 'hourly', 'daily', 'lifetime', 'meta', 'viewers'):
+                    for table in ('snapshots', 'samples', 'hourly', 'daily', 'lifetime', 'meta', 'viewers', 'watch_pending'):
                         con.execute(f'DELETE FROM {table}')
                 con.close()
                 redis.delete(REDIS_KEY)
@@ -480,6 +909,8 @@ class Plugin:
                     return result
                 labels = {'hour': 'Last hour', 'today': 'Today', 'week': 'Last 7 days', 'month': 'This month'}
                 lines = [f"{labels[name]}: out {_size(v['out'])} / in {_size(v['in'])}" for name, v in result['periods'].items()]
+                if 'cap' in result:
+                    lines.append('Cap: ' + _cap_summary(result['cap']))
                 for category, key in (('Users this month', 'by_user'), ('Channels this month', 'by_channel')):
                     lines.append(category + ': ' + (', '.join(f"{x['name']} {_size(x['out'] + x['in'])}"
                                                               + (f" ({_duration(x['watch'])})" if x['watch'] else '')

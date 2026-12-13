@@ -21,6 +21,7 @@ Useful when a VPS plan has a bandwidth cap, or to see who and what uses the most
 - Samples upstream and downstream byte counters.
 - Counts watch time per user and channel.
 - Keeps aggregate history in SQLite and exposes Prometheus metrics.
+- Estimates monthly cap usage and sends optional alerts when the cap state changes.
 
 ## Repository structure
 
@@ -56,6 +57,27 @@ HLS clients count as watching while the proxy keeps touching them (`last_active`
 count the bytes of HLS segments per client, so per-user bytes for HLS viewers stay at zero; their channel's
 inbound bytes are still counted.
 
+Set **Minimum watch seconds** to count only viewers who reach a minimum per session. When a viewer qualifies,
+all time accumulated for that viewer in the session is credited to the current poll's hour and day. A viewer who
+leaves before qualifying loses the pending seconds. Each catch-up viewer qualifies independently.
+
+## Monthly cap
+
+Set **Monthly cap (GB)** to track sampled streaming bytes against a limit in decimal GB. The estimate starts at
+the beginning of each calendar month in the configured time zone. It covers the selected traffic directions.
+HLS outbound bytes and non-proxy traffic are excluded, so the VPS provider's billed usage can be higher.
+
+The Usage API returns `cap` when enabled. It contains `limit_bytes`, `warn_bytes`, `used_bytes`, `percent`,
+`projected_bytes`, `state`, and `state_code`. The projection uses the elapsed share of the local calendar month
+and is `null` during the first 24 elapsed hours. The highest applicable state is reported.
+
+| State | Code | Condition |
+|---|---|---|
+| `over` | 3 | Used bytes meet or exceed the limit. |
+| `warn` | 2 | Used bytes meet or exceed the warning threshold. |
+| `pace` | 1 | Projected bytes exceed the limit. |
+| `ok` | 0 | Usage is below those thresholds. |
+
 ## Install
 
 1. Install **Stream Usage** from the Dispatcharr plugin registry, or download `stream_usage-<version>.zip` from the
@@ -73,6 +95,7 @@ Requires Dispatcharr 0.34.0 or later (0.1.0 also ran on 0.33). Requested capabil
 | Access user account data | Maps session user IDs to usernames. |
 | Write outside plugin storage | Keeps its SQLite database in `/data/plugin_data/stream_usage`. |
 | Run host processes | Only the **Reload Dispatcharr** action, which finds the uwsgi process to reload. |
+| Make outbound network requests | Sends optional cap and test alerts to the configured destinations. |
 
 ## Settings
 
@@ -85,13 +108,41 @@ Requires Dispatcharr 0.34.0 or later (0.1.0 also ran on 0.33). Requested capabil
 | Daily retention days | 400 | How long per-day rows are kept. |
 | Top users and channels | 5 | How many users/channels the summaries and the Exporter payload list (max 100). |
 | Publish for Exporter | off | Writes a summary to Redis for [Dispatcharr Exporter](https://github.com/swvn-dispatch/dispatcharr-exporter) (see below). |
+| Monthly cap (GB) (`monthly_cap_gb`) | 0 | Monthly allowance in decimal GB (1 GB = 1 billion bytes). 0 disables the cap. |
+| Cap warning percent (`cap_warn_percent`) | 80 | Percentage of the limit that triggers the warning state. |
+| Cap traffic direction (`cap_direction`) | both | Count outbound (`out`), inbound (`in`), or both (`both`). |
+| Minimum watch seconds (`min_watch_seconds`) | 0 | Seconds a viewer must accumulate per session before watch time counts. 0 credits time on every qualifying poll. |
+| Notification URLs (`notify_urls`) | blank | Whitespace-separated destinations in a masked field. |
+| Server label (`server_label`) | blank | Name included in alerts. Blank uses the hostname. |
+
+## Notifications
+
+Separate URLs with spaces in the settings form or with any whitespace in an API request. Percent-encode spaces
+inside a URL as `%20`, and percent-encode reserved characters in credentials. Use **Test alert** to check delivery.
+Cap alerts include the server label, state, usage, limit, percentage, and projection when available. Each destination
+gets alerts when its state changes, including a clear when the state returns to `ok`. Failed destinations are retried
+at most once every 10 minutes while they still need the transition.
+
+| Service | URL format |
+|---|---|
+| Telegram | `tgram://<bot_token>/<chat_id>[/<chat_id>...]` |
+| Discord | `discord://<webhook_id>/<webhook_token>` |
+| Slack | `slack://<T>/<B>/<token>` |
+| ntfy | `ntfy://[user:pass@]host/topic` for HTTP, `ntfys://[user:pass@]host/topic` for HTTPS, or `ntfy://topic` for ntfy.sh over HTTPS |
+| Gotify | `gotify://host/<token>` for HTTP or `gotifys://host/<token>` for HTTPS |
+| Pushover | `pover://<user_key>@<app_token>` |
+| JSON webhook | `json://host/path` for HTTP or `jsons://host/path` for HTTPS. Sends `title`, `body`, and `type`. |
+| SMTP | `mailto://user:pass@smtp-host[:port]?to=a@example.com,b@example.com&security=starttls`. Security can be `starttls` (default), `ssl`, or `none`. Omit `user:pass@` for a relay that accepts mail without login. |
 
 ## Actions
 
-- **Show usage**: last hour, today, last 7 days and this month, plus the top users and channels this month.
+- **Show usage**: last hour, today, last 7 days and this month, plus the top users and channels this month and the
+  monthly cap summary when enabled.
 - **Usage API**: the same as JSON, with watch seconds (`watch`) per user and channel and a `users` map of every
-  user's bytes out and watch seconds for today and this month. Pass `{"hours": N}` (up to 1488) for an hourly series.
+  user's bytes out and watch seconds for today and this month. Pass `{"hours": N}` (up to 1488) for an hourly series
+  with `out`, `in`, and `watch` in each bucket.
 - **Status**: last poll time, live sessions, poll duration and database size.
+- **Test alert**: sends one test message to each configured destination and reports any delivery errors.
 - **Apply schedule**: creates or updates the periodic poll task.
 - **Reset counters**: deletes all collected history.
 - **Reload Dispatcharr**: sends SIGHUP to the uWSGI master so a newly imported version is picked up by the workers.
@@ -116,6 +167,12 @@ With *Publish for Exporter* on, each poll stores a compact JSON summary in the R
 
 User and channel series are capped at *Top users and channels*; the rest is summed into `other`, and once `other`
 carries bytes the listed names stay fixed so every counter only goes up.
+
+The Redis payload keeps `v: 1`. Its additions are lifetime watch seconds in `totals.watch`, per-user
+`{username, seconds}` entries in `users.watch`, per-channel `{channel, seconds}` entries in `channels.watch`, and
+the `cap` object when enabled. Watch lists have their own pinned labels. Period totals report bytes out and in.
+If the UTF-8 payload exceeds 60 KiB, it omits both watch lists. If it still exceeds 64 KiB, it falls back to
+the 0.3.0 payload. Exporter 3.4.0 continues to read the byte metrics from the same fields.
 
 ## Notes
 
